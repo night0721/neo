@@ -37,6 +37,7 @@ struct {
 	char query[MAX_QUERY];
 	char matched[MAX_QUERY]; /* The query that matches belongs to */
 	int nlines, nmatches, nscanned, qlen, sel, rows, cols, tty_fd;
+	int cur; /* Where in the query to type */
 	int loading, redraw;
 	struct termios orig;
 } e = { .tty_fd = -1 };
@@ -333,10 +334,15 @@ void draw()
 	/* Simple scrolling: keep selection in view */
 	if (e.sel >= vis_rows) start = e.sel - vis_rows + 1;
 
-	/* Clear and draw prompt, saving the cursor position at its end */
+	/* Clear and draw prompt, up to the cursor first to save its position */
+	char head[MAX_QUERY];
+	memcpy(head, e.query, e.cur);
+	head[e.cur] = 0;
 	fputs("\033[H\033[J\033[?7l\033[?25l" GREEN ">" RESET " ", f);
+	put_text(f, head, e.cols - 3, NULL, 0);
+	fputs("\0337\r\033[2C", f);
 	put_text(f, e.query, e.cols - 3, NULL, 0);
-	fputs("\0337\r\n", f);
+	fputs("\r\n", f);
 
 	for (int i = start; i < start + vis_rows && i < e.nmatches; i++) {
 		char *line = e.lines[e.order[i]];
@@ -347,7 +353,7 @@ void draw()
 		put_text(f, line, e.cols - 2, pos, strlen(e.matched));
 		fputs("\r\n", f);
 	}
-	/* Put the cursor back at the end of the query */
+	/* Put the cursor back in the query */
 	fputs("\0338\033[?25h", f);
 	fclose(f);
 
@@ -360,6 +366,23 @@ void draw()
 }
 
 /*
+ * Start of the UTF-8 character before or after position i in the query
+ */
+int prev_char(int i)
+{
+	if (i > 0) i--;
+	while (i > 0 && (e.query[i] & 0xc0) == 0x80) i--;
+	return i;
+}
+
+int next_char(int i)
+{
+	if (i < e.qlen) i++;
+	while (i < e.qlen && (e.query[i] & 0xc0) == 0x80) i++;
+	return i;
+}
+
+/*
  * Returns 1 when the user has made a choice
  */
 int handle_key(char c)
@@ -368,25 +391,30 @@ int handle_key(char c)
 	if (esc == 1) {
 		esc = 2;
 	} else if (esc == 2) {
+		/* Skip parameters, like the ones sent when ctrl is held */
+		if (c >= 0x20 && c <= 0x3f) return 0;
 		esc = 0;
 		update(0);
 		if (c == 'A') { if (e.sel > 0) e.sel--; }
 		else if (c == 'B') { if (e.sel < e.nmatches - 1) e.sel++; }
+		else if (c == 'C') e.cur = next_char(e.cur);
+		else if (c == 'D') e.cur = prev_char(e.cur);
 	} else if (c == 27) {
 		esc = 1;
 	} else if (c == 127 || c == 8) {
-		/* Remove a whole UTF-8 character, not just its last byte */
-		while (e.qlen > 0 && (e.query[e.qlen - 1] & 0xc0) == 0x80) e.qlen--;
-		if (e.qlen > 0) e.qlen--;
-		e.query[e.qlen] = 0;
+		int to = prev_char(e.cur);
+		memmove(e.query + to, e.query + e.cur, e.qlen - e.cur + 1);
+		e.qlen -= e.cur - to;
+		e.cur = to;
 		e.sel = 0;
 	} else if (c == '\r' || c == '\n') {
 		/* Choose from what is on the screen, if there is anything */
 		update(e.nmatches == 0);
 		return e.nmatches > 0 || !e.loading;
 	} else if (((c & 0x80) || isprint((unsigned char)c)) && e.qlen < MAX_QUERY - 1) {
-		e.query[e.qlen++] = c;
-		e.query[e.qlen] = 0;
+		memmove(e.query + e.cur + 1, e.query + e.cur, e.qlen - e.cur + 1);
+		e.query[e.cur++] = c;
+		e.qlen++;
 		e.sel = 0;
 	}
 	return 0;

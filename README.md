@@ -1,11 +1,24 @@
 # neo
 neo is a fuzzy finder inspired by fnf and supports basic colours.
 
+# Features
+- Shows the list while input is still loading
+- No limit on the number or length of lines
+- Keeps colours in the input
+- Puts the terminal back as it was when it exits
+
 # Usage
 ```
 cat file | neo
 echo -e "choice1\nchoice2\nchoice3" | neo
 ```
+
+| Key | Action |
+|---|---|
+| Up, Down | move the selection |
+| Left, Right | move the cursor in the query |
+| Enter | print the selected line |
+| Ctrl-C | quit without choosing |
 
 # Dependencies
 None
