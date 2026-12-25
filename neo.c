@@ -6,14 +6,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <termios.h>
 #include <unistd.h>
 #include <signal.h>
+#include <time.h>
 #include <wchar.h>
 
-#define MAX_LINES 100000
-#define MAX_LEN 4096
+#define BLOCK_SIZE (1 << 20)
+#define FRAME_MS 50 /* Time between redraws while input is loading */
 #define MAX_QUERY 128
+#define MAX_SCORE (MAX_QUERY * 90)
+#define MIN_SCORE -32768
 #define TAB_WIDTH 8
 
 #define RESET  "\033[0m"
@@ -23,18 +27,22 @@
 #define ORANGE "\033[38;2;250;179;135m"
 
 typedef struct {
-	int idx, score, pos[MAX_QUERY];
+	int idx, score;
 } match_t;
 
 struct {
 	char **lines;
-	match_t *matches;
+	match_t *matches; /* In input order */
+	int *order; /* Line numbers of the matches, best first */
 	char query[MAX_QUERY];
-	int nlines, nmatches, qlen, sel, rows, cols, tty_fd;
+	char matched[MAX_QUERY]; /* The query that matches belongs to */
+	int nlines, nmatches, nscanned, qlen, sel, rows, cols, tty_fd;
+	int loading, redraw;
 	struct termios orig;
-} e;
+} e = { .tty_fd = -1 };
 
-volatile sig_atomic_t resized;
+unsigned char lower[256];
+volatile sig_atomic_t resized, suspended, quit;
 
 void write_all(const char *s, size_t n)
 {
@@ -49,22 +57,47 @@ void write_all(const char *s, size_t n)
 	}
 }
 
-void cleanup(int sig)
+void enter_screen()
 {
-	(void)sig;
-	const char seq[] = RESET "\033[?25h\033[?7h\033[2J\033[H";
+	const char seq[] = "\033[?1049h";
+	struct termios raw = e.orig;
+	raw.c_lflag &= ~(ECHO | ICANON);
+	tcsetattr(e.tty_fd, TCSAFLUSH, &raw);
 	write_all(seq, sizeof(seq) - 1);
-	tcsetattr(e.tty_fd, TCSAFLUSH, &e.orig);
-	if (sig == 0) {
-		return;
-	}
-	exit(sig ? 1 : 0);
+	e.redraw = 1;
 }
 
-void on_resize(int sig)
+void leave_screen()
 {
-	(void)sig;
-	resized = 1;
+	/* Erase first, for terminals without an alternate screen */
+	const char seq[] = RESET "\033[H\033[J\033[?25h\033[?7h\033[?1049l";
+	write_all(seq, sizeof(seq) - 1);
+	tcsetattr(e.tty_fd, TCSAFLUSH, &e.orig);
+}
+
+void on_signal(int sig)
+{
+	if (sig == SIGWINCH) resized = 1;
+	else if (sig == SIGTSTP) suspended = 1;
+	else quit = 1;
+}
+
+void *xrealloc(void *p, size_t size)
+{
+	p = realloc(p, size);
+	if (!p) {
+		leave_screen();
+		fputs("neo: out of memory\n", stderr);
+		exit(1);
+	}
+	return p;
+}
+
+long long now_ms()
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
 }
 
 void get_size()
@@ -73,6 +106,60 @@ void get_size()
 	ioctl(e.tty_fd, TIOCGWINSZ, &ws);
 	e.rows = ws.ws_row ? ws.ws_row : 24;
 	e.cols = ws.ws_col ? ws.ws_col : 80;
+}
+
+void add_line(char *line)
+{
+	static size_t cap;
+	if ((size_t)e.nlines == cap) {
+		cap = cap ? cap * 2 : 1024;
+		e.lines = xrealloc(e.lines, cap * sizeof(*e.lines));
+		e.matches = xrealloc(e.matches, cap * sizeof(*e.matches));
+		e.order = xrealloc(e.order, cap * sizeof(*e.order));
+	}
+	e.lines[e.nlines++] = line;
+}
+
+/*
+ * Do one read from stdin and add the lines it completes. They are not copied
+ * but point into the block, so a block with lines in it has to stay in place
+ */
+void load()
+{
+	static char *block;
+	static size_t size, len, start; /* start of the unfinished last line */
+
+	if (len == size) {
+		size_t part = len - start;
+		size = part * 2 > BLOCK_SIZE ? part * 2 : BLOCK_SIZE;
+		if (start == 0) {
+			block = xrealloc(block, size + 1);
+		} else {
+			char *next = xrealloc(NULL, size + 1);
+			memcpy(next, block + start, part);
+			block = next;
+			start = 0;
+			len = part;
+		}
+	}
+
+	ssize_t r = read(STDIN_FILENO, block + len, size - len);
+	if (r < 0 && (errno == EINTR || errno == EAGAIN)) return;
+	if (r <= 0) {
+		block[len] = 0;
+		if (len > start) add_line(block + start);
+		e.loading = 0;
+		return;
+	}
+
+	char *p = block + len, *nl;
+	len += r;
+	while ((nl = memchr(p, '\n', block + len - p))) {
+		*nl = 0;
+		add_line(block + start);
+		p = nl + 1;
+		start = p - block;
+	}
 }
 
 /*
@@ -87,61 +174,99 @@ int esc_len(const char *s)
 }
 
 /*
- * Fuzzy match scoring function
+ * Fuzzy match n in h. Returns 0 if it doesn't match, otherwise sets score and,
+ * unless pos is NULL, the position of each matched byte
  */
-int fzy_score(const char *n, const char *h, int *pos)
+int fzy_score(const char *n, const char *h, int *score, long *pos)
 {
-	int ni = 0, hi = 0, score = 0, last_hi = -1;
-	int nlen = strlen(n), hlen = strlen(h);
-	while (ni < nlen && hi < hlen) {
-		int esc = esc_len(h + hi);
-		if (esc) {
-			hi += esc;
+	long hi, s = 0, first = 0, last_hi = -1;
+	int ni = 0, esc;
+	unsigned char c, want = lower[(unsigned char)n[0]];
+
+	for (hi = 0; want && (c = h[hi]); hi++) {
+		if (c == '\033' && (esc = esc_len(h + hi))) {
+			hi += esc - 1;
 			continue;
 		}
-		if (tolower((unsigned char)h[hi]) == tolower((unsigned char)n[ni])) {
-			int s = 10;
-			if (hi == 0 || strchr("/._- ", h[hi-1])) s += 30;
-			if (last_hi != -1 && hi == last_hi + 1) s += 50;
-			else if (last_hi != -1) s -= (hi - last_hi) * 2;
-			score += s;
-			pos[ni] = hi;
-			last_hi = hi;
-			ni++;
-		}
-		hi++;
+		if (lower[c] != want) continue;
+
+		s += 10;
+		if (hi == 0 || strchr("/._- ", h[hi-1])) s += 30;
+		if (last_hi == -1) first = hi;
+		else if (hi == last_hi + 1) s += 50;
+		else s -= (hi - last_hi) * 2;
+		if (pos) pos[ni] = hi;
+		last_hi = hi;
+		want = lower[(unsigned char)n[++ni]];
 	}
-	if (ni == nlen && nlen > 0) return score - pos[0];
-	return -1000000;
+	if (want) return 0;
+	s -= first;
+	*score = s < MIN_SCORE ? MIN_SCORE : s;
+	return 1;
 }
 
-int cmp_match(const void *a, const void *b)
+/*
+ * Counting sort, which leaves equal scores in input order
+ */
+void sort_matches()
 {
-	return ((match_t *)b)->score - ((match_t *)a)->score;
+	static int count[MAX_SCORE - MIN_SCORE + 1];
+	int total = 0;
+	memset(count, 0, sizeof(count));
+	for (int i = 0; i < e.nmatches; i++) count[MAX_SCORE - e.matches[i].score]++;
+	for (int i = 0; i <= MAX_SCORE - MIN_SCORE; i++) {
+		int n = count[i];
+		count[i] = total;
+		total += n;
+	}
+	for (int i = 0; i < e.nmatches; i++)
+		e.order[count[MAX_SCORE - e.matches[i].score]++] = e.matches[i].idx;
 }
 
-void update()
+/*
+ * Bring the matches up to date with the query. Lines that arrived since the
+ * last time are only looked at if the query changed or new_lines is set
+ */
+void update(int new_lines)
 {
-	e.nmatches = 0;
-	for (int i = 0; i < e.nlines; i++) {
-		int p[MAX_QUERY], s = (e.qlen == 0) ? 0 : fzy_score(e.query, e.lines[i], p);
-		if (s > -1000000) {
-			e.matches[e.nmatches].idx = i;
-			e.matches[e.nmatches].score = s;
-			if (e.qlen > 0) memcpy(e.matches[e.nmatches].pos, p, sizeof(int) * e.qlen);
-			e.nmatches++;
+	int score, selected = -1;
+	if (strcmp(e.query, e.matched)) {
+		int n = 0;
+		if (strncmp(e.query, e.matched, strlen(e.matched)) == 0) {
+			/* Only added to: what didn't match before won't match now */
+			for (int i = 0; i < e.nmatches; i++) {
+				int idx = e.matches[i].idx;
+				if (fzy_score(e.query, e.lines[idx], &score, NULL))
+					e.matches[n++] = (match_t){ idx, score };
+			}
+		} else {
+			e.nscanned = 0;
 		}
+		e.nmatches = n;
+		strcpy(e.matched, e.query);
+	} else {
+		if (!new_lines || e.nscanned == e.nlines) return;
+		/* Don't let better matches move a selection made by the user */
+		if (e.sel > 0) selected = e.order[e.sel];
 	}
-	if (e.qlen > 0) qsort(e.matches, e.nmatches, sizeof(match_t), cmp_match);
+
+	for (; e.nscanned < e.nlines; e.nscanned++) {
+		if (fzy_score(e.query, e.lines[e.nscanned], &score, NULL))
+			e.matches[e.nmatches++] = (match_t){ e.nscanned, score };
+	}
+	sort_matches();
+	if (selected != -1) while (e.order[e.sel] != selected) e.sel++;
 }
 
 /*
  * Print s using at most width columns, highlighting the bytes listed in pos
  */
-void put_text(FILE *f, const char *s, int width, const int *pos, int npos)
+void put_text(FILE *f, const char *s, int width, const long *pos, int npos)
 {
-	int col = 0, pi = 0, i = 0, len = strlen(s), coloured = 0;
-	while (i < len) {
+	long i = 0;
+	int col = 0, pi = 0, coloured = 0;
+	if (width < 0) width = 0;
+	while (s[i]) {
 		int n = esc_len(s + i);
 		if (n) {
 			/* Keep colours, drop sequences that would move the cursor */
@@ -157,7 +282,7 @@ void put_text(FILE *f, const char *s, int width, const int *pos, int npos)
 		mbstate_t st = {0};
 		const char *out = s + i;
 		int outlen, w;
-		size_t r = mbrtowc(&wc, s + i, len - i, &st);
+		size_t r = mbrtowc(&wc, s + i, strnlen(s + i, MB_CUR_MAX), &st);
 		if (r == (size_t)-1 || r == (size_t)-2) {
 			n = 1;
 			w = -1;
@@ -196,6 +321,8 @@ void put_text(FILE *f, const char *s, int width, const int *pos, int npos)
 
 void draw()
 {
+	static char *shown;
+	static size_t nshown;
 	char *buf = NULL;
 	size_t n = 0;
 	int vis_rows = e.rows - 2; /* 1 for query, 1 for padding/status */
@@ -212,78 +339,147 @@ void draw()
 	fputs("\0337\r\n", f);
 
 	for (int i = start; i < start + vis_rows && i < e.nmatches; i++) {
-		match_t *m = &e.matches[i];
+		char *line = e.lines[e.order[i]];
+		long pos[MAX_QUERY];
+		int score;
+		fzy_score(e.matched, line, &score, pos);
 		fputs((i == e.sel) ? RED ">" RESET " " : "  ", f);
-		put_text(f, e.lines[m->idx], e.cols - 2, m->pos, e.qlen);
+		put_text(f, line, e.cols - 2, pos, strlen(e.matched));
 		fputs("\r\n", f);
 	}
 	/* Put the cursor back at the end of the query */
 	fputs("\0338\033[?25h", f);
-	if (fclose(f) == 0) write_all(buf, n);
-	free(buf);
+	fclose(f);
+
+	/* Most redraws while loading change nothing on the screen */
+	if (e.redraw || n != nshown || memcmp(buf, shown, n)) write_all(buf, n);
+	e.redraw = 0;
+	free(shown);
+	shown = buf;
+	nshown = n;
+}
+
+/*
+ * Returns 1 when the user has made a choice
+ */
+int handle_key(char c)
+{
+	static int esc; /* Bytes seen of an escape sequence */
+	if (esc == 1) {
+		esc = 2;
+	} else if (esc == 2) {
+		esc = 0;
+		update(0);
+		if (c == 'A') { if (e.sel > 0) e.sel--; }
+		else if (c == 'B') { if (e.sel < e.nmatches - 1) e.sel++; }
+	} else if (c == 27) {
+		esc = 1;
+	} else if (c == 127 || c == 8) {
+		/* Remove a whole UTF-8 character, not just its last byte */
+		while (e.qlen > 0 && (e.query[e.qlen - 1] & 0xc0) == 0x80) e.qlen--;
+		if (e.qlen > 0) e.qlen--;
+		e.query[e.qlen] = 0;
+		e.sel = 0;
+	} else if (c == '\r' || c == '\n') {
+		/* Choose from what is on the screen, if there is anything */
+		update(e.nmatches == 0);
+		return e.nmatches > 0 || !e.loading;
+	} else if (((c & 0x80) || isprint((unsigned char)c)) && e.qlen < MAX_QUERY - 1) {
+		e.query[e.qlen++] = c;
+		e.query[e.qlen] = 0;
+		e.sel = 0;
+	}
+	return 0;
 }
 
 int main()
 {
-	char line[MAX_LEN];
 	setlocale(LC_CTYPE, "");
 	if (MB_CUR_MAX == 1) setlocale(LC_CTYPE, "C.UTF-8");
+	for (int i = 0; i < 256; i++) lower[i] = tolower(i);
 
-	e.lines = malloc(sizeof(char *) * MAX_LINES);
-	while (e.nlines < MAX_LINES && fgets(line, sizeof(line), stdin)) {
-		line[strcspn(line, "\n")] = 0;
-		e.lines[e.nlines++] = strdup(line);
-	}
+	/* Lines typed on the terminal have to be complete before it is taken over */
+	e.loading = fcntl(STDIN_FILENO, F_GETFD) != -1;
+	while (e.loading && isatty(STDIN_FILENO)) load();
 
 	e.tty_fd = open("/dev/tty", O_RDWR);
+	if (e.tty_fd < 0) {
+		perror("neo: /dev/tty");
+		return 1;
+	}
 	tcgetattr(e.tty_fd, &e.orig);
-	struct termios raw = e.orig;
-	raw.c_lflag &= ~(ECHO | ICANON);
-	tcsetattr(e.tty_fd, TCSAFLUSH, &raw);
 
-	get_size();
-	e.matches = malloc(sizeof(match_t) * e.nlines);
-
-	signal(SIGINT, cleanup);
-	/* No SA_RESTART, so that a resize interrupts read() */
+	/* Signals only arrive during pselect(), so they can't be missed */
+	const int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGTSTP, SIGWINCH };
 	struct sigaction sa = {0};
-	sa.sa_handler = on_resize;
-	sigaction(SIGWINCH, &sa, NULL);
-	update(); draw();
+	sigset_t blocked, unblocked;
+	sa.sa_handler = on_signal;
+	sigemptyset(&blocked);
+	for (int i = 0; i < 5; i++) {
+		sigaddset(&blocked, sigs[i]);
+		sigaction(sigs[i], &sa, NULL);
+	}
+	sigprocmask(SIG_BLOCK, &blocked, &unblocked);
 
-	char c;
+	enter_screen();
+	get_size();
+	draw();
+
+	long long drawn = now_ms(), due = 0; /* When to redraw, -1 for never */
 	for (;;) {
-		ssize_t r = read(e.tty_fd, &c, 1);
+		fd_set fds;
+		struct timespec wait = {0};
+		if (due > now_ms()) wait.tv_nsec = (due - now_ms()) * 1000000;
+		FD_ZERO(&fds);
+		FD_SET(e.tty_fd, &fds);
+		if (e.loading) FD_SET(STDIN_FILENO, &fds);
+		if (pselect(e.tty_fd + 1, &fds, NULL, NULL, due < 0 ? NULL : &wait, &unblocked) < 0) {
+			if (errno != EINTR) break;
+			FD_ZERO(&fds);
+		}
+
+		if (quit) {
+			leave_screen();
+			return 1;
+		}
+		if (suspended) {
+			suspended = 0;
+			leave_screen();
+			raise(SIGSTOP);
+			enter_screen();
+			resized = 1;
+		}
 		if (resized) {
 			resized = 0;
 			get_size();
+			e.redraw = 1;
+			due = 0;
+		}
+
+		/* Take all pending keys before doing the work for them */
+		if (FD_ISSET(e.tty_fd, &fds)) {
+			char c;
+			if (read(e.tty_fd, &c, 1) != 1) break;
+			if (handle_key(c)) {
+				leave_screen();
+				if (e.nmatches > 0) puts(e.lines[e.order[e.sel]]);
+				return 0;
+			}
+			due = 0;
+			continue;
+		}
+		if (FD_ISSET(STDIN_FILENO, &fds)) {
+			load();
+			if (!e.loading) due = 0;
+			else if (due < 0) due = drawn + FRAME_MS;
+		}
+		if (due >= 0 && now_ms() >= due) {
+			update(1);
 			draw();
+			drawn = now_ms();
+			due = -1;
 		}
-		if (r < 0 && errno == EINTR) continue;
-		if (r != 1) break;
-		if (c == 27) {
-			char seq[2];
-			if (read(e.tty_fd, seq, 2) < 2) continue;
-			if (seq[1] == 'A') { if (e.sel > 0) e.sel--; }
-			else if (seq[1] == 'B') { if (e.sel < e.nmatches - 1) e.sel++; }
-		} else if (c == 127 || c == 8) {
-			/* Remove a whole UTF-8 character, not just its last byte */
-			while (e.qlen > 0 && (e.query[e.qlen - 1] & 0xc0) == 0x80) e.qlen--;
-			if (e.qlen > 0) e.qlen--;
-			e.query[e.qlen] = 0;
-			e.sel = 0; update();
-		} else if (c == '\r' || c == '\n') {
-			char *res = (e.nmatches > 0) ? strdup(e.lines[e.matches[e.sel].idx]) : NULL;
-			cleanup(0);
-			if (res) printf("%s\n", res);
-			return 0;
-		} else if (((c & 0x80) || isprint((unsigned char)c)) && e.qlen < MAX_QUERY - 1) {
-			e.query[e.qlen++] = c;
-			e.query[e.qlen] = 0;
-			e.sel = 0; update();
-		}
-		draw();
 	}
-	cleanup(0);
+	leave_screen();
 	return 0;
 }
